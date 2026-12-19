@@ -1,0 +1,141 @@
+# Publishes the HTTP YouTube transcript MCP image to GHCR and follows upstream releases.
+# - schedule: checks the latest upstream release every 6h and builds it if not published here
+# - workflow_dispatch / repository_dispatch: publish a specific upstream tag immediately
+# - push tags v*: publish that tag
+name: GHCR release
+
+on:
+  push:
+    tags: ["v*"]
+  repository_dispatch:
+    types: [youtube-transcript-release]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream release tag to publish (empty = latest upstream release)"
+        required: false
+        type: string
+      force:
+        description: "Rebuild even if this release is already published"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 */6 * * *"
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: ghcr-release-youtube-transcript
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: jkawamoto/mcp-youtube-transcript
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/youtube-transcript-mcp
+
+jobs:
+  publish:
+    name: build & publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Resolve the release tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REQUESTED_TAG: ${{ inputs.tag || github.event.client_payload.tag || github.ref_name }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          raw="${REQUESTED_TAG:-}"
+          case "$raw" in
+            v[0-9]*) tag="$raw" ;;
+            *)       tag="" ;;
+          esac
+          if [ -z "$tag" ]; then
+            tag="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name)"
+          fi
+          echo "upstream tag: ${tag}"
+
+          if ! gh api "repos/${UPSTREAM_REPO}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+            echo "::error::Tag ${tag} does not exist upstream"
+            exit 1
+          fi
+
+          if [ "${FORCE}" = "true" ]; then
+            publish=true
+          elif gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            publish=false
+            echo "::notice::Release ${tag} already published - nothing to do (use force to rebuild)"
+          else
+            publish=true
+          fi
+
+          version="${tag#v}"
+          latest_upstream="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name 2>/dev/null || true)"
+          if [ "$tag" = "$latest_upstream" ]; then is_latest=true; else is_latest=false; fi
+
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "publish=${publish}"
+            echo "is_latest=${is_latest}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out repository
+        if: steps.resolve.outputs.publish == 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up Buildx
+        if: steps.resolve.outputs.publish == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: steps.resolve.outputs.publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        if: steps.resolve.outputs.publish == 'true'
+        id: tags
+        run: |
+          {
+            echo "tags<<EOF"
+            echo "${IMAGE_NAME}:${{ steps.resolve.outputs.version }}"
+            if [ "${{ steps.resolve.outputs.is_latest }}" = "true" ]; then
+              echo "${IMAGE_NAME}:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push image
+        if: steps.resolve.outputs.publish == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            YT_REF=${{ steps.resolve.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.resolve.outputs.version }}
+
+      - name: Publish GitHub release
+        if: steps.resolve.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          VERSION: ${{ steps.resolve.outputs.version }}
+          IS_LATEST: ${{ steps.resolve.outputs.is_latest }}
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            args=(--title "$TAG" --notes "Built from ${UPSTREAM_REPO}@${TAG}. Image: ${IMAGE_NAME}:${VERSION}")
+            if [ "$IS_LATEST" = "true" ]; then args+=(--latest); fi
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${args[@]}"
+          fi
