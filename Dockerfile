@@ -1,24 +1,30 @@
-# HTTP wrapper for jkawamoto/mcp-youtube-transcript.
-# mcp-proxy exposes the upstream stdio server over Streamable HTTP at :8000/mcp.
-FROM ghcr.io/sparfenyuk/mcp-proxy:v0.15.2-debian
+# Single-process Streamable HTTP wrapper for jkawamoto/mcp-youtube-transcript.
+# Serves /mcp and /healthz directly on :8000 without mcp-proxy.
+FROM ghcr.io/astral-sh/uv:python3.13-alpine AS builder
 
-ARG YT_REF=v0.8.5
+ARG YT_REF=v0.8.6
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy
 
-USER root
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache git ca-certificates
 
-# Install the upstream stdio server at build time, pinned to YT_REF.
-RUN uv tool install --from "git+https://github.com/jkawamoto/mcp-youtube-transcript@${YT_REF}" mcp-youtube-transcript
+# Install upstream package into an isolated venv at build time, pinned to YT_REF.
+RUN uv venv /opt/venv \
+    && uv pip install --no-cache --python /opt/venv/bin/python \
+       "mcp-youtube-transcript @ git+https://github.com/jkawamoto/mcp-youtube-transcript@${YT_REF}"
 
-ENV PATH="/root/.local/bin:${PATH}"
+FROM python:3.13-alpine
+
+COPY --from=builder /opt/venv /opt/venv
+COPY server.py /app/server.py
+
+ENV PATH="/opt/venv/bin:${PATH}" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
 
 LABEL org.opencontainers.image.source="https://github.com/bestonephoenix/youtube-transcript-mcp" \
-      org.opencontainers.image.description="MCP proxy exposing YouTube transcript tools over Streamable HTTP"
+      org.opencontainers.image.description="Single-process Streamable HTTP server for YouTube transcript MCP tools"
 
+WORKDIR /app
 EXPOSE 8000
-CMD ["--host=0.0.0.0", "--port=8000", \
-     "--allowed-host", "youtube-transcript-mcp:8000", \
-     "--allowed-host", "127.0.0.1:8000", \
-     "--", "mcp-youtube-transcript"]
+CMD ["python", "/app/server.py"]
