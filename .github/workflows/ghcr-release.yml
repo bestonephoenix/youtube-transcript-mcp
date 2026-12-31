@@ -26,6 +26,7 @@ on:
 permissions:
   contents: write
   packages: write
+  issues: write
 
 concurrency:
   group: ghcr-release-youtube-transcript
@@ -34,6 +35,7 @@ concurrency:
 env:
   UPSTREAM_REPO: jkawamoto/mcp-youtube-transcript
   IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/youtube-transcript-mcp
+  FAILURE_LABEL: upstream-breakage
 
 jobs:
   publish:
@@ -92,14 +94,6 @@ jobs:
         if: steps.resolve.outputs.publish == 'true'
         uses: docker/setup-buildx-action@v3
 
-      - name: Log in to GHCR
-        if: steps.resolve.outputs.publish == 'true'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Compute image tags
         if: steps.resolve.outputs.publish == 'true'
         id: tags
@@ -113,18 +107,150 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Build and push image
+      - name: Build image (local)
         if: steps.resolve.outputs.publish == 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
-          push: true
+          load: true
+          push: false
           tags: ${{ steps.tags.outputs.tags }}
           build-args: |
             YT_REF=${{ steps.resolve.outputs.tag }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.resolve.outputs.version }}
+
+      - name: Smoke test image
+        if: steps.resolve.outputs.publish == 'true'
+        env:
+          TEST_IMAGE: ${{ env.IMAGE_NAME }}:${{ steps.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          container="yt-mcp-smoke"
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              echo "::group::Smoke test container logs"
+              docker logs "$container" 2>&1 || true
+              echo "::endgroup::"
+            fi
+            docker rm -f "$container" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker rm -f "$container" >/dev/null 2>&1 || true
+          docker run -d --name "$container" -p 127.0.0.1:8000:8000 "$TEST_IMAGE"
+
+          ready=false
+          for _ in $(seq 1 30); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/healthz || true)"
+            if [ "$code" = "204" ]; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" != "true" ]; then
+            echo "::error::Container did not become ready on /healthz (expected HTTP 204)"
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import json
+          import urllib.request
+
+          URL = "http://127.0.0.1:8000/mcp"
+          EXPECTED_TOOLS = {
+              "get_transcript",
+              "get_timed_transcript",
+              "get_video_info",
+              "get_available_languages",
+          }
+
+          def parse_mcp_response(content_type: str, raw: bytes) -> dict:
+              text = raw.decode("utf-8")
+              if "text/event-stream" in content_type.lower():
+                  for line in text.splitlines():
+                      if line.startswith("data:"):
+                          payload = line[5:].strip()
+                          if payload:
+                              return json.loads(payload)
+                  raise RuntimeError(f"No data line found in SSE response: {text!r}")
+              return json.loads(text)
+
+          def post_rpc(payload: dict, session_id: str | None = None):
+              headers = {
+                  "Content-Type": "application/json",
+                  "Accept": "application/json, text/event-stream",
+                  "Host": "127.0.0.1:8000",
+              }
+              if session_id:
+                  headers["Mcp-Session-Id"] = session_id
+              req = urllib.request.Request(
+                  URL,
+                  data=json.dumps(payload).encode("utf-8"),
+                  headers=headers,
+                  method="POST",
+              )
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  return resp.status, dict(resp.headers.items()), resp.read()
+
+          status, headers, body = post_rpc({
+              "jsonrpc": "2.0",
+              "id": 1,
+              "method": "initialize",
+              "params": {
+                  "protocolVersion": "2025-03-26",
+                  "capabilities": {},
+                  "clientInfo": {"name": "smoke-test", "version": "1.0.0"},
+              },
+          })
+          assert status == 200, f"initialize returned HTTP {status}"
+          init_data = parse_mcp_response(headers.get("Content-Type", ""), body)
+          assert "result" in init_data, f"initialize failed: {init_data}"
+          session_id = next((v for k, v in headers.items() if k.lower() == "mcp-session-id"), None)
+
+          post_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}, session_id=session_id)
+
+          status, headers, body = post_rpc(
+              {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+              session_id=session_id,
+          )
+          assert status == 200, f"tools/list returned HTTP {status}"
+          tools_data = parse_mcp_response(headers.get("Content-Type", ""), body)
+          found_tools = {tool["name"] for tool in tools_data.get("result", {}).get("tools", [])}
+          missing = EXPECTED_TOOLS - found_tools
+          assert not missing, f"Missing expected tools: {sorted(missing)} (found: {sorted(found_tools)})"
+          print(f"Smoke test OK — tools: {sorted(found_tools)}")
+          PY
+
+          size_bytes="$(docker image inspect --format '{{.Size}}' "$TEST_IMAGE")"
+          size_mb="$((size_bytes / 1024 / 1024))"
+          mem_usage="$(docker stats --no-stream --format '{{.MemUsage}}' "$container")"
+          echo "Image size: ~${size_mb} MiB"
+          echo "Idle memory (after smoke test): ${mem_usage}"
+
+      - name: Log in to GHCR
+        if: steps.resolve.outputs.publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image
+        id: push
+        if: steps.resolve.outputs.publish == 'true'
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r image_tag; do
+            if [ -n "$image_tag" ]; then
+              docker push "$image_tag"
+            fi
+          done <<< "$TAGS"
 
       - name: Publish GitHub release
         if: steps.resolve.outputs.publish == 'true'
@@ -164,4 +290,64 @@ jobs:
             args=(--title "$TAG" --notes-file "$notes_file")
             if [ "$IS_LATEST" = "true" ]; then args+=(--latest); fi
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${args[@]}"
+          fi
+
+      - name: Close open failure issues on success
+        if: success() && steps.resolve.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          open_issues="$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$FAILURE_LABEL" --state open --json number --jq '.[].number' 2>/dev/null || true)"
+          for num in $open_issues; do
+            gh issue close "$num" --repo "$GITHUB_REPOSITORY" \
+              --comment "Resolved: build, smoke test, and publish succeeded for \`${TAG}\` (${RUN_URL})."
+          done
+
+      - name: Flag upstream/build failure via GitHub issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.tag || inputs.tag || github.event.client_payload.tag || 'latest' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_OUTCOME: ${{ steps.push.outcome }}
+        run: |
+          set -euo pipefail
+          gh label create "$FAILURE_LABEL" \
+            --repo "$GITHUB_REPOSITORY" \
+            --color B60205 \
+            --description "Automated upstream sync, build, or smoke-test failure" \
+            --force >/dev/null 2>&1 || true
+
+          title="Upstream update failed: ${TAG}"
+          timestamp="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          body_file="$(mktemp)"
+          trap 'rm -f "$body_file"' EXIT
+          {
+            printf 'The automated GHCR release pipeline failed for **`%s@%s`**.\n\n' "$UPSTREAM_REPO" "$TAG"
+            printf -- '- **Latest failed run:** %s\n' "$RUN_URL"
+            printf -- '- **Trigger:** `%s`\n' "$EVENT_NAME"
+            printf -- '- **Last failed at:** %s\n\n' "$timestamp"
+            if [ "$PUSH_OUTCOME" = "success" ]; then
+              printf 'The image was pushed to GHCR, but a subsequent step (such as publishing the GitHub release) failed. This issue will close automatically once a subsequent publish succeeds.\n'
+            else
+              printf 'No new image was pushed to GHCR for this failed run. This issue will close automatically once a subsequent build, smoke test, and publish succeeds.\n'
+            fi
+          } > "$body_file"
+
+          existing_json="$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$FAILURE_LABEL" --state open --limit 1 --json number,title)"
+          existing_num="$(jq -r '.[0].number // ""' <<< "$existing_json")"
+          existing_title="$(jq -r '.[0].title // ""' <<< "$existing_json")"
+
+          if [ -n "$existing_num" ]; then
+            gh issue edit "$existing_num" --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$body_file"
+            if [ "$existing_title" != "$title" ]; then
+              gh issue comment "$existing_num" --repo "$GITHUB_REPOSITORY" \
+                --body "Now also failing for \`${TAG}\`: ${RUN_URL}"
+            fi
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --label "$FAILURE_LABEL" --body-file "$body_file"
           fi

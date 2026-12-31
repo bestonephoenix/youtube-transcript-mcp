@@ -1,9 +1,11 @@
 # youtube-transcript-mcp
 
+[![GHCR release](https://github.com/bestonephoenix/youtube-transcript-mcp/actions/workflows/ghcr-release.yml/badge.svg)](https://github.com/bestonephoenix/youtube-transcript-mcp/actions/workflows/ghcr-release.yml)
+
 Container image that exposes [jkawamoto/mcp-youtube-transcript](https://github.com/jkawamoto/mcp-youtube-transcript)
 over **Streamable HTTP** in a single Python process on Alpine Linux.
 
-The upstream project only ships a stdio CLI, so this repo installs the upstream package at build time (pinned to an upstream release tag) and serves its `MCPServer` directly via Streamable HTTP (`server.py`) without running a separate `mcp-proxy` process.
+The upstream project only ships a stdio CLI, so this repo installs the upstream package at build time (pinned to an upstream release tag) and serves its `MCPServer` directly via Streamable HTTP (`server.py`) without running a separate `mcp-proxy` process. *(Because `server.py` calls upstream's `server(...)` function directly, a future upstream signature change may require a small wrapper update — the workflow smoke test catches this before pushing.)*
 
 ## Image
 
@@ -34,7 +36,11 @@ The upstream project only ships a stdio CLI, so this repo installs the upstream 
 
 ## Updates
 
-`.github/workflows/ghcr-release.yml` runs every 6 hours, resolves the latest upstream release tag, builds it with `YT_REF=<tag>`, pushes `:<version>` and `:latest` to GHCR, and creates a matching release in this repo (including the upstream release notes). It can also be triggered manually:
+`.github/workflows/ghcr-release.yml` runs every 6 hours, resolves the latest upstream release tag, builds it with `YT_REF=<tag>`, smoke-tests `/healthz` and `/mcp` (`initialize` + `tools/list`), and only then pushes `:<version>` and `:latest` to GHCR and creates a matching release (including the upstream release notes).
+
+If a build or smoke test fails, `:latest` is not updated and the workflow opens (or updates) a single `upstream-breakage` GitHub issue with a link to the failing run; it closes automatically on the next successful publish.
+
+It can also be triggered manually:
 
 ```bash
 gh workflow run ghcr-release.yml
