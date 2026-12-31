@@ -134,8 +134,34 @@ jobs:
           VERSION: ${{ steps.resolve.outputs.version }}
           IS_LATEST: ${{ steps.resolve.outputs.is_latest }}
         run: |
+          set -euo pipefail
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            args=(--title "$TAG" --notes "Built from ${UPSTREAM_REPO}@${TAG}. Image: ${IMAGE_NAME}:${VERSION}")
+            upstream_json="$(mktemp)"
+            notes_file="$(mktemp)"
+            trap 'rm -f "$upstream_json" "$notes_file"' EXIT
+
+            if gh api "repos/${UPSTREAM_REPO}/releases/tags/${TAG}" > "$upstream_json" 2>/dev/null; then
+              upstream_url="$(jq -r '.html_url // ""' "$upstream_json")"
+              upstream_body="$(jq -r '.body // ""' "$upstream_json" | tr -d '\r')"
+              upstream_url="${upstream_url:-https://github.com/${UPSTREAM_REPO}/releases/tag/${TAG}}"
+            else
+              echo "::warning::No upstream GitHub release found for ${UPSTREAM_REPO}@${TAG}; publishing without upstream notes"
+              upstream_url="https://github.com/${UPSTREAM_REPO}/tree/${TAG}"
+              upstream_body=""
+            fi
+
+            {
+              printf 'Built from [%s@%s](%s). Image: `%s:%s`\n' \
+                "$UPSTREAM_REPO" "$TAG" "$upstream_url" "$IMAGE_NAME" "$VERSION"
+              if [ -n "${upstream_body//[[:space:]]/}" ]; then
+                printf '\n---\n\n'
+                printf '**Upstream release notes** ([%s@%s](%s)):\n\n' \
+                  "$UPSTREAM_REPO" "$TAG" "$upstream_url"
+                printf '%s\n' "$upstream_body"
+              fi
+            } > "$notes_file"
+
+            args=(--title "$TAG" --notes-file "$notes_file")
             if [ "$IS_LATEST" = "true" ]; then args+=(--latest); fi
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${args[@]}"
           fi
