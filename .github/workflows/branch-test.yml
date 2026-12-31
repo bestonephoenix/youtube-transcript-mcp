@@ -64,6 +64,8 @@ jobs:
               echo "::group::Smoke test container logs"
               docker logs "$container" 2>&1 || true
               echo "::endgroup::"
+              logs_tail="$(docker logs "$container" 2>&1 | tail -n 15 | tr '\n' ' ' || true)"
+              echo "::error::Smoke test failed (container logs: ${logs_tail})"
             fi
             docker rm -f "$container" >/dev/null 2>&1 || true
           }
@@ -82,7 +84,7 @@ jobs:
             sleep 1
           done
           if [ "$ready" != "true" ]; then
-            echo "::error::Container did not become ready on /healthz (expected HTTP 204)"
+            echo "::error::Container did not become ready on /healthz (expected HTTP 204, last HTTP ${code})"
             exit 1
           fi
 
@@ -92,6 +94,8 @@ jobs:
 
           python3 - <<'PY'
           import json
+          import sys
+          import urllib.error
           import urllib.request
 
           URL = "http://127.0.0.1:8000/mcp"
@@ -127,44 +131,50 @@ jobs:
                   headers=headers,
                   method="POST",
               )
-              with urllib.request.urlopen(req, timeout=15) as resp:
-                  return resp.status, dict(resp.headers.items()), resp.read()
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+              except urllib.error.HTTPError as exc:
+                  err_body = exc.read().decode("utf-8", errors="replace")
+                  raise RuntimeError(f"{payload.get('method')} returned HTTP {exc.code}: {err_body}") from exc
 
-          status, headers, body = post_rpc({
-              "jsonrpc": "2.0",
-              "id": 1,
-              "method": "initialize",
-              "params": {
-                  "protocolVersion": "2025-03-26",
-                  "capabilities": {},
-                  "clientInfo": {"name": "smoke-test", "version": "1.0.0"},
-              },
-          })
-          assert status == 200, f"initialize returned HTTP {status}"
-          init_data = parse_mcp_response(headers.get("Content-Type", ""), body)
-          assert "result" in init_data, f"initialize failed: {init_data}"
-          session_id = next((v for k, v in headers.items() if k.lower() == "mcp-session-id"), None)
+          try:
+              status, headers, body = post_rpc({
+                  "jsonrpc": "2.0",
+                  "id": 1,
+                  "method": "initialize",
+                  "params": {
+                      "protocolVersion": "2025-03-26",
+                      "capabilities": {},
+                      "clientInfo": {"name": "smoke-test", "version": "1.0.0"},
+                  },
+              })
+              assert status == 200, f"initialize returned HTTP {status}"
+              init_data = parse_mcp_response(headers.get("content-type", ""), body)
+              assert "result" in init_data, f"initialize failed: {init_data}"
+              session_id = headers.get("mcp-session-id")
 
-          post_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}, session_id=session_id)
+              post_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}, session_id=session_id)
 
-          status, headers, body = post_rpc(
-              {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-              session_id=session_id,
-          )
-          assert status == 200, f"tools/list returned HTTP {status}"
-          tools_data = parse_mcp_response(headers.get("Content-Type", ""), body)
-          found_tools = {tool["name"] for tool in tools_data.get("result", {}).get("tools", [])}
-          missing = EXPECTED_TOOLS - found_tools
-          assert not missing, f"Missing expected tools: {sorted(missing)} (found: {sorted(found_tools)})"
-          print(f"Smoke test OK — tools: {sorted(found_tools)}")
+              status, headers, body = post_rpc(
+                  {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                  session_id=session_id,
+              )
+              assert status == 200, f"tools/list returned HTTP {status}"
+              tools_data = parse_mcp_response(headers.get("content-type", ""), body)
+              found_tools = {tool["name"] for tool in tools_data.get("result", {}).get("tools", [])}
+              missing = EXPECTED_TOOLS - found_tools
+              assert not missing, f"Missing expected tools: {sorted(missing)} (found: {sorted(found_tools)})"
+              print(f"::notice::Smoke test OK — tools: {sorted(found_tools)}")
+          except Exception as exc:
+              print(f"::error::Smoke test Python error: {exc}", file=sys.stderr)
+              raise
           PY
 
           size_bytes="$(docker image inspect --format '{{.Size}}' "$IMAGE_TAG")"
           size_mb="$((size_bytes / 1024 / 1024))"
           idle_mem_after="$(docker stats --no-stream --format '{{.MemUsage}}' "$container")"
-          echo "Image size: ~${size_mb} MiB"
-          echo "Idle memory (before MCP request): ${idle_mem_before}"
-          echo "Idle memory (after smoke test): ${idle_mem_after}"
+          echo "::notice::Image size: ~${size_mb} MiB | Idle memory (before MCP): ${idle_mem_before} | After smoke test: ${idle_mem_after}"
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
