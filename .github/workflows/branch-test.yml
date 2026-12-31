@@ -1,0 +1,177 @@
+# Temporary workflow to build, smoke-test, and publish a test image for single-process-http.
+# Only pushes :single-process-http (never touches :latest or GitHub releases).
+# Remove this file before merging into main.
+name: Branch test build
+
+on:
+  push:
+    branches: [single-process-http]
+    paths:
+      - Dockerfile
+      - server.py
+      - .github/workflows/branch-test.yml
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  UPSTREAM_REPO: jkawamoto/mcp-youtube-transcript
+  IMAGE_TAG: ghcr.io/${{ github.repository_owner }}/youtube-transcript-mcp:single-process-http
+
+jobs:
+  build-test-push:
+    name: build, smoke-test & push test tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out branch
+        uses: actions/checkout@v4
+
+      - name: Resolve latest upstream tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name)"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Building test image from ${UPSTREAM_REPO}@${tag}"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build test image (local)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          push: false
+          tags: ${{ env.IMAGE_TAG }}
+          build-args: |
+            YT_REF=${{ steps.resolve.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.resolve.outputs.tag }}-single-process-http
+
+      - name: Smoke test image
+        run: |
+          set -euo pipefail
+          container="yt-mcp-smoke"
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              echo "::group::Smoke test container logs"
+              docker logs "$container" 2>&1 || true
+              echo "::endgroup::"
+            fi
+            docker rm -f "$container" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker rm -f "$container" >/dev/null 2>&1 || true
+          docker run -d --name "$container" -p 127.0.0.1:8000:8000 "$IMAGE_TAG"
+
+          ready=false
+          for _ in $(seq 1 30); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/healthz || true)"
+            if [ "$code" = "204" ]; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" != "true" ]; then
+            echo "::error::Container did not become ready on /healthz (expected HTTP 204)"
+            exit 1
+          fi
+
+          # Measure idle memory before sending MCP requests
+          sleep 2
+          idle_mem_before="$(docker stats --no-stream --format '{{.MemUsage}}' "$container")"
+
+          python3 - <<'PY'
+          import json
+          import urllib.request
+
+          URL = "http://127.0.0.1:8000/mcp"
+          EXPECTED_TOOLS = {
+              "get_transcript",
+              "get_timed_transcript",
+              "get_video_info",
+              "get_available_languages",
+          }
+
+          def parse_mcp_response(content_type: str, raw: bytes) -> dict:
+              text = raw.decode("utf-8")
+              if "text/event-stream" in content_type.lower():
+                  for line in text.splitlines():
+                      if line.startswith("data:"):
+                          payload = line[5:].strip()
+                          if payload:
+                              return json.loads(payload)
+                  raise RuntimeError(f"No data line found in SSE response: {text!r}")
+              return json.loads(text)
+
+          def post_rpc(payload: dict, session_id: str | None = None):
+              headers = {
+                  "Content-Type": "application/json",
+                  "Accept": "application/json, text/event-stream",
+                  "Host": "127.0.0.1:8000",
+              }
+              if session_id:
+                  headers["Mcp-Session-Id"] = session_id
+              req = urllib.request.Request(
+                  URL,
+                  data=json.dumps(payload).encode("utf-8"),
+                  headers=headers,
+                  method="POST",
+              )
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  return resp.status, dict(resp.headers.items()), resp.read()
+
+          status, headers, body = post_rpc({
+              "jsonrpc": "2.0",
+              "id": 1,
+              "method": "initialize",
+              "params": {
+                  "protocolVersion": "2025-03-26",
+                  "capabilities": {},
+                  "clientInfo": {"name": "smoke-test", "version": "1.0.0"},
+              },
+          })
+          assert status == 200, f"initialize returned HTTP {status}"
+          init_data = parse_mcp_response(headers.get("Content-Type", ""), body)
+          assert "result" in init_data, f"initialize failed: {init_data}"
+          session_id = next((v for k, v in headers.items() if k.lower() == "mcp-session-id"), None)
+
+          post_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}, session_id=session_id)
+
+          status, headers, body = post_rpc(
+              {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+              session_id=session_id,
+          )
+          assert status == 200, f"tools/list returned HTTP {status}"
+          tools_data = parse_mcp_response(headers.get("Content-Type", ""), body)
+          found_tools = {tool["name"] for tool in tools_data.get("result", {}).get("tools", [])}
+          missing = EXPECTED_TOOLS - found_tools
+          assert not missing, f"Missing expected tools: {sorted(missing)} (found: {sorted(found_tools)})"
+          print(f"Smoke test OK — tools: {sorted(found_tools)}")
+          PY
+
+          size_bytes="$(docker image inspect --format '{{.Size}}' "$IMAGE_TAG")"
+          size_mb="$((size_bytes / 1024 / 1024))"
+          idle_mem_after="$(docker stats --no-stream --format '{{.MemUsage}}' "$container")"
+          echo "Image size: ~${size_mb} MiB"
+          echo "Idle memory (before MCP request): ${idle_mem_before}"
+          echo "Idle memory (after smoke test): ${idle_mem_after}"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push test image
+        run: docker push "$IMAGE_TAG"
